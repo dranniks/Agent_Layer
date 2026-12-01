@@ -1,0 +1,265 @@
+openapi: 3.1.0
+info:
+  title: Абзац — агентный уровень
+  description: |-
+    LLM, вариант 5: отзыв на описание с пояснениями к каждому из 5–10 абзацев. Агент обращается к локальной Ollama: POST /api/chat с stream=true возвращает NDJSON, message.content собирается до done=true. Для каждого абзаца формируется отдельный комментарий. Штатная модель — qwen2.5:3b, около 3 млрд параметров; модель задаётся OLLAMA_MODEL. Готовый комментарий делится без разрыва символов на части UTF-8 не более 1000 байт. Агент отправляет транспорту POST /manifest, затем отдельный POST /transfer для каждой части. Это исходящие вызовы других сервисов, а не входящие маршруты агента.
+
+    Служебные страницы: /docs — Swagger UI, /redoc — ReDoc, /openapi.json — данная спецификация. GET /health обращается к GET /api/tags локальной Ollama и проверяет наличие выбранной модели.
+  version: 1.0.0
+paths:
+  /analyze:
+    post:
+      summary: Принять описание для анализа локальной LLM
+      operationId: agent_analyze_post
+      requestBody:
+        required: true
+        description: JSON-объект. Неизвестные поля запрещены.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DescriptionMessage'
+            example:
+              request_id: 958394fa-c574-4914-934b-42c468595034
+              username: Анна
+              send_time: '2026-11-22T12:00:00.000Z'
+              paragraphs_count: 5
+              description: |-
+                Мы разрабатываем сервис обмена книгами между жителями одного района.
+
+                Пользователь размещает книгу и находит интересующее издание поблизости.
+
+                Основная аудитория — студенты и молодые семьи, желающие обмениваться книгами.
+
+                Встречу для передачи книги участники согласуют самостоятельно.
+
+                Успех сервиса оценивается количеством завершённых обменов и отзывами участников.
+      responses:
+        '202':
+          description: Задание принято либо ранее принятое идентичное задание подтверждено.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyzeResponse'
+              example:
+                status: accepted
+                paragraphs_count: 5
+        '401':
+          description: Межсервисный ключ отсутствует или неверен.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: Межсервисный ключ отсутствует или неверен.
+        '409':
+          description: request_id уже используется с другим описанием
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: request_id уже используется с другим описанием
+        '429':
+          description: Очередь агента занята; повторите позже
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: Очередь агента занята; повторите позже
+        '422':
+          description: Неверный JSON, типы полей или межполевые ограничения.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+              example:
+                detail:
+                - loc:
+                  - body
+                  - paragraphs_count
+                  msg: Input should be less than or equal to 10
+                  type: less_than_equal
+      security:
+      - InternalKey: []
+      tags:
+      - Анализ
+      description: Принимает запрос транспорта и запускает фоновое задание. HTTP 202 подтверждает постановку задания,
+        а не завершение генерации. Абзацы обрабатываются последовательно; одновременно модель обслуживает одно описание.
+        При повторе того же request_id с тем же содержимым новое задание не создаётся. При ином содержимом возвращается
+        409. Лимит — 10 незавершённых заданий, затем 429. Ошибка Ollama после HTTP 202 передаётся отдельным манифестом
+        error=true, total_segments=0, после чего агент продолжает остальные абзацы. Поле description трактуется
+        как данные пользователя.
+  /health:
+    get:
+      summary: Готовность Ollama и наличие модели
+      operationId: agent_health_get
+      responses:
+        '200':
+          description: Ollama доступна, выбранная модель найдена в /api/tags.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentHealth'
+              example:
+                status: ok
+                model: qwen2.5:3b
+        '503':
+          description: Ollama или модель qwen2.5:3b недоступны
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              example:
+                detail: Ollama или модель qwen2.5:3b недоступны
+      security: []
+      tags:
+      - Состояние
+      description: Проверяет доступность локальной Ollama и наличие выбранной модели. Генерацию текста не запускает
+        и доставку в Kafka не проверяет.
+components:
+  schemas:
+    AnalyzeResponse:
+      properties:
+        status:
+          type: string
+          title: Status
+          description: Результат приёма запроса
+        paragraphs_count:
+          type: integer
+          maximum: 10.0
+          minimum: 5.0
+          title: Paragraphs Count
+          description: Число абзацев принятого описания.
+      additionalProperties: false
+      type: object
+      required:
+      - status
+      - paragraphs_count
+      title: AnalyzeResponse
+    DescriptionMessage:
+      properties:
+        request_id:
+          type: string
+          format: uuid
+          title: Request Id
+          description: UUID запроса, одинаковый на трёх уровнях
+        username:
+          type: string
+          maxLength: 40
+          minLength: 1
+          pattern: ^\S(?:[^\r\n]*\S)?$
+          title: Username
+          description: Имя отправителя
+        send_time:
+          type: string
+          format: date-time
+          title: Send Time
+          description: Время отправки исходного описания с часовым поясом
+        paragraphs_count:
+          type: integer
+          maximum: 10.0
+          minimum: 5.0
+          title: Paragraphs Count
+          description: Число абзацев исходного описания
+        description:
+          type: string
+          maxLength: 30000
+          minLength: 1
+          title: Description
+          description: Описание из 5–10 абзацев, разделённых пустой строкой
+      additionalProperties: false
+      type: object
+      required:
+      - request_id
+      - username
+      - send_time
+      - paragraphs_count
+      - description
+      title: DescriptionMessage
+      description: Описание из 5–10 непустых абзацев. Разделитель — пустая строка; CRLF нормализуется в LF. paragraphs_count
+        должен совпадать с фактическим числом абзацев. send_time содержит часовой пояс.
+    ErrorResponse:
+      properties:
+        detail:
+          type: string
+          title: Detail
+          description: Пояснение причины ошибки на русском языке.
+      additionalProperties: false
+      type: object
+      required:
+      - detail
+      title: ErrorResponse
+    HTTPValidationError:
+      properties:
+        detail:
+          items:
+            $ref: '#/components/schemas/ValidationError'
+          type: array
+          title: Detail
+          description: Список нарушенных ограничений полей и структуры запроса.
+      type: object
+      title: HTTPValidationError
+      description: Ошибка структуры JSON, типов, ограничений полей или межполевой проверки. detail содержит список
+        ошибок с loc, msg и type.
+    ValidationError:
+      properties:
+        loc:
+          items:
+            anyOf:
+            - type: string
+            - type: integer
+          type: array
+          title: Location
+          description: 'Путь к некорректному полю: body, имя поля либо индекс.'
+        msg:
+          type: string
+          title: Message
+          description: Текст сообщения валидатора.
+        type:
+          type: string
+          title: Error Type
+          description: Машинный код нарушения ограничения.
+      type: object
+      required:
+      - loc
+      - msg
+      - type
+      title: ValidationError
+    AgentHealth:
+      type: object
+      additionalProperties: false
+      required:
+      - status
+      - model
+      properties:
+        status:
+          type: string
+          enum:
+          - ok
+          description: Ollama доступна и модель загружена.
+        model:
+          type: string
+          description: Имя модели, выбранной OLLAMA_MODEL.
+  securitySchemes:
+    InternalKey:
+      type: apiKey
+      in: header
+      name: X-Internal-Key
+      description: Общий межсервисный ключ INTERNAL_API_KEY из .env, не менее 16 символов. Для просмотра документации
+        ключ не требуется.
+servers:
+- url: /
+  description: 'Текущий сервер Swagger UI: поддерживает LAN-адрес и изменённый порт'
+- url: http://localhost:8000
+  description: Локальный запуск, стандартный порт
+- url: http://127.0.0.1:8000
+  description: Локальный адрес IPv4
+externalDocs:
+  description: Учебное задание по сетевым технологиям
+  url: https://github.com/iu5git/Networking
+tags:
+- name: Анализ
+  description: Асинхронная генерация отдельных комментариев к абзацам.
+- name: Состояние
+  description: Проверка готовности зависимостей; авторизация не требуется.
